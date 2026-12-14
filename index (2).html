@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>SquadCommand</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0e1218"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+:root{--bg:#0e1218;--p:#151b24;--b:#263243;--t:#dbe3ee;--m:#8392a6;--a:#e0a93b;--i:#5cc8d7;--w:#ef8a4b;--e:#ef6a5b}
+*{box-sizing:border-box}html,body{height:100%;margin:0;background:var(--bg);color:var(--t);font:15px/1.4 system-ui,sans-serif}
+body{padding-top:env(safe-area-inset-top,0)}#app{display:flex;flex-direction:column;height:100%}
+#v{flex:1;overflow:auto;padding:12px}#v.ch{display:flex;flex-direction:column;overflow:hidden}#feed{flex:1;overflow:auto;margin:8px 0}
+nav{display:flex;background:var(--p);border-top:1px solid var(--b);padding-bottom:env(safe-area-inset-bottom,0)}
+nav button{flex:1;background:0;border:0;color:var(--m);padding:8px 0;font-size:11px;border-radius:0;margin:0}nav b{display:block;font-size:19px;font-weight:400}nav .on{color:var(--a)}
+.c{background:var(--p);border:1px solid var(--b);border-radius:12px;padding:12px;margin-bottom:10px}.c .c{background:#10161e}
+h3{margin:10px 0 6px;font-size:13px;color:var(--m);font-weight:600}
+input,select,textarea,button{font:inherit;color:var(--t);background:#10161e;border:1px solid var(--b);border-radius:8px;padding:9px;width:100%;margin:3px 0}
+button{width:auto;background:#1c2634}.pri{background:var(--a);color:#1a1204;border:0;font-weight:600}
+.r{display:flex;gap:6px;align-items:center}.r>*{flex:1}.r>button{flex:none}
+small{color:var(--m)}label{display:block;color:var(--m);font-size:13px}label input[type=checkbox]{width:auto;margin-right:6px}
+.ev{font:12px ui-monospace,monospace;padding:4px 8px;border-left:3px solid var(--i);margin:4px 0;color:var(--m)}.ev.key{border-color:var(--w)}.ev.mgr{border-color:var(--a)}.ev.err{border-color:var(--e);color:var(--e)}
+.m{padding:8px 10px;border-radius:12px;margin:6px 0;white-space:pre-wrap;word-break:break-word;max-width:92%}.m.user{background:#23384f;margin-left:auto}.m.assistant{background:var(--p);border:1px solid var(--b)}.m small{display:block;color:var(--a)}
+pre{background:#090d12;padding:8px;border-radius:8px;overflow:auto;font-size:12px;white-space:pre}code{background:#090d12;padding:1px 4px;border-radius:4px}
+.bar{height:6px;background:#090d12;border-radius:4px;overflow:hidden;margin:6px 0}.bar i{display:block;height:100%;background:var(--a)}
+.dr{position:fixed;left:0;right:0;bottom:0;height:80%;background:var(--p);border-top:2px solid var(--a);border-radius:16px 16px 0 0;transform:translateY(105%);transition:transform .25s;overflow:auto;padding:14px;z-index:9}.dr.o{transform:none}
+img{max-width:100%;border-radius:8px}details{margin:4px 0}
+</style></head><body><div id="app"><main id="v"></main><nav></nav></div><div class="dr" id="dr"></div>
+<script>
+/* SquadCommand · Phase 1 (Coding/Planning + Image)
+ARCHITECTURE  UI tabs → Manager AI (trim · route/plan · loop+duplicate guard · Anti-Kaboom compress) → Soldier → Magazine rotator (429/402/401/5xx/timeout failover) → provider
+SCHEMA  IndexedDB squadcommand/k/db (optional AES-GCM passphrase)
+ keys[{id,slot,name,base,key,model,limit,on,used,cool}]  array order = magazine priority within a slot
+ soldiers[{id,name,role,prompt,slot,budget,call,write}]  armies[{id,name,soldiers:[id]}]  policy{mode,maxTokens,hops,media,ctx,thr}
+ projects[{id,name,army,cap,used,fold,chat[],feed[],mem{brief,decisions[],tasks[{t,s}],art[{name,type,src,by}],sum}}] */
+const $=s=>document.querySelector(s),E=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const U=()=>Math.random().toString(36).slice(2,9),now=()=>Date.now(),tok=s=>Math.ceil((typeof s=='string'?s:JSON.stringify(s)).length/4);
+const SLOTS={code:'Coding & Logic',plan:'Planning & Reasoning',image:'Image / Visual'},SO=Object.entries(SLOTS);
+let DB,PW=null,tab='projects',pid=null,busy=false,files=[],_d;
+const seed=()=>{const s=[['Architect','Plans structure, stack and tasks','Break work into clear, minimal steps. Be concise.','plan',1200,1,1],['Code Writer','Writes code','Write complete, working code. No filler.','code',2000,0,1],['Bug Reviewer','Reviews code','Find bugs and risks. Short numbered list.','code',1000,0,0],['Visual Designer','Makes images','Write the exact image to generate.','image',500,0,1]].map(([name,role,prompt,slot,budget,call,write])=>({id:U(),name,role,prompt,slot,budget,call:!!call,write:!!write}));return{keys:[],soldiers:s,armies:[{id:U(),name:'Full-Stack App Squad',soldiers:s.map(x=>x.id)}],projects:[],policy:{mode:'balanced',maxTokens:6000,hops:3,media:true,ctx:8000,thr:.7}}};
+
+/* ---- storage (local only, optional AES-GCM) ---- */
+const idb=()=>_d||(_d=new Promise((r,j)=>{const q=indexedDB.open('squadcommand',1);q.onupgradeneeded=()=>q.result.createObjectStore('k');q.onsuccess=()=>r(q.result);q.onerror=j}));
+const iget=async()=>{const d=await idb();return new Promise(r=>{const q=d.transaction('k').objectStore('k').get('db');q.onsuccess=()=>r(q.result)})};
+const iput=async v=>{const d=await idb();return new Promise(r=>{const t=d.transaction('k','readwrite');t.objectStore('k').put(v,'db');t.oncomplete=r})};
+const te=new TextEncoder(),dk=async(p,s)=>crypto.subtle.deriveKey({name:'PBKDF2',salt:s,iterations:150000,hash:'SHA-256'},await crypto.subtle.importKey('raw',te.encode(p),'PBKDF2',false,['deriveKey']),{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+const save=async()=>{try{if(!PW)return await iput({p:DB});const s=crypto.getRandomValues(new Uint8Array(16)),i=crypto.getRandomValues(new Uint8Array(12));await iput({s,i,c:await crypto.subtle.encrypt({name:'AES-GCM',iv:i},await dk(PW,s),te.encode(JSON.stringify(DB)))})}catch(e){console.error(e)}};
+const load=async()=>{const r=await iget();if(!r)return seed();if(r.p)return r.p;for(;;){PW=prompt('Vault passphrase');if(PW===null)throw 0;try{return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:r.i},await dk(PW,r.s),r.c)))}catch{alert('Wrong passphrase')}}};
+
+/* ---- Magazine Key Rotator ---- */
+const mags=s=>DB.keys.filter(k=>k.slot==s),ready=k=>k.on&&k.cool<now()&&(!k.limit||k.used<k.limit);
+const st=k=>!k.on?'OFF':k.limit&&k.used>=k.limit?'Empty':k.cool>now()?'Cooling '+Math.ceil((k.cool-now())/1000)+'s':'Ready';
+const P_=()=>DB.projects.find(p=>p.id==pid);
+const log=(p,t,k='mgr')=>{p.feed.push({t,k,ts:now()});if(p.feed.length>200)p.feed.shift();if(tab=='chat'&&pid==p.id)feed()};
+async function rotate(p,slot,path,body){
+ if(slot=='plan'&&!mags('plan').length)slot='code';
+ const list=mags(slot).filter(k=>k.on);if(!list.length)throw Error('No keys loaded for '+SLOTS[slot]+' — add one in API Vault');
+ let last;
+ for(const [i,k] of list.entries()){
+  if(!ready(k))continue;
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),60000);
+  try{
+   const r=await fetch(k.base.replace(/\/+$/,'')+path,{method:'POST',signal:c.signal,headers:{'Content-Type':'application/json',Authorization:'Bearer '+k.key},body:JSON.stringify({...body,model:k.model})});
+   clearTimeout(t);
+   if(r.ok){k.used++;return await r.json()}
+   const x=r.status+' '+(await r.text()).slice(0,160),ra=+r.headers.get('retry-after')||0,cd={429:(ra||60)*1e3,402:36e5,401:864e5}[r.status]||(r.status>=500?3e4:0);
+   if(!cd)throw Error(x);
+   k.cool=now()+cd;last=Error(x);log(p,`Key "${k.name}" returned ${r.status} → cooling ${Math.round(cd/1e3)}s`,'key')
+  }catch(e){
+   clearTimeout(t);
+   if(e.name!='AbortError'&&!(e instanceof TypeError))throw e;
+   k.cool=now()+3e4;last=e;log(p,`Key "${k.name}" ${e.name=='AbortError'?'timed out':'unreachable (network/CORS)'} → cooling 30s`,'key')
+  }
+  const n=list.slice(i+1).find(ready);if(n)log(p,`Failover → backup key "${n.name}"`,'key')
+ }
+ throw last||Error('Every key in this magazine is cooling down or empty')
+}
+
+/* ---- Manager AI: memory digest, trimming, dedupe, Anti-Kaboom ---- */
+const digest=p=>{const m=p.mem;return`BRIEF: ${m.brief||'-'}\nDECISIONS: ${m.decisions.slice(-12).join(' | ')||'-'}\nOPEN TASKS: ${m.tasks.filter(t=>t.s!='done').map(t=>`[${t.s}] ${t.t}`).join('; ')||'-'}\nARTIFACTS: ${m.art.slice(-6).map(a=>a.name).join(', ')||'-'}\nSUMMARY: ${m.sum||'-'}`};
+const ctxMsgs=p=>p.chat.slice(p.fold).filter(m=>m.text).map(m=>({role:m.role,content:m.text})),live=p=>tok(digest(p))+tok(ctxMsgs(p));
+const trim=(s,m)=>{const seen=new Set(),cap={strict:8e3,balanced:2e4,quality:6e4}[m];let o=s.replace(/[ \t]+/g,' ').replace(/\n{3,}/g,'\n\n').split('\n').filter(l=>{const k=l.trim().toLowerCase();if(k.length<12)return true;if(seen.has(k))return false;seen.add(k);return true}).join('\n');if(o.length>cap)o=o.slice(0,cap*.6)+'\n…[Manager trimmed the middle]…\n'+o.slice(-cap*.4);return o};
+const sim=(a,b)=>{if(!b)return 0;const A=new Set(a.toLowerCase().split(/\W+/)),B=new Set(b.toLowerCase().split(/\W+/));let n=0;A.forEach(x=>B.has(x)&&n++);return n/(A.size+B.size-n||1)};
+async function compress(p){
+ const P=DB.policy;if(live(p)<P.ctx*P.thr)return;
+ const old=p.chat.slice(p.fold).slice(0,-4);if(old.length<2)return;
+ const text=old.filter(m=>m.text).map(m=>m.role+': '+m.text.slice(0,1500)).join('\n');let s;
+ try{const r=await rotate(p,'plan','/chat/completions',{max_tokens:500,messages:[{role:'system',content:'Compress this conversation. Reply with JSON only: {"decisions":["..."],"facts":"short paragraph of key facts"}'},{role:'user',content:text}]});s=JSON.parse(r.choices[0].message.content.replace(/```json|```/g,''))}catch{s={decisions:[],facts:text.slice(0,600)}}
+ p.mem.decisions.push(...(Array.isArray(s.decisions)?s.decisions:[]).slice(0,8).map(String));p.mem.sum=((p.mem.sum||'')+' '+(s.facts||'')).slice(-2500);p.fold+=old.length;
+ log(p,`Anti-Kaboom: folded ${old.length} older turns (${tok(text).toLocaleString()} tok) into Shared Memory`)
+}
+
+/* ---- Soldier execution ---- */
+async function run(p,s,task,prior,att,T){
+ const P=DB.policy;
+ if(s.slot=='image'){
+  if(P.media&&!confirm(`Manager approval needed\n${s.name} → Image API\n"${task.slice(0,140)}"`)){log(p,`You declined ${s.name}'s image call`);return{}}
+  const r=await rotate(p,'image','/images/generations',{prompt:task.slice(0,3000),n:1}),d=r.data?.[0]||{},src=d.url||(d.b64_json?'data:image/png;base64,'+d.b64_json:'');
+  if(!src)throw Error('Image API returned no image');
+  p.mem.art.push({name:'image-'+(p.mem.art.length+1),type:'image',src,by:s.name});T.spent+=200;return{img:src}
+ }
+ const im=att.filter(a=>a.type=='image'),txt=(prior?`Teammate notes:\n${prior}\n\n`:'')+task;
+ const sys=`${s.prompt}\nYou are "${s.name}" (${s.role}) in an AI squad. Shared project memory:\n${digest(p)}\n`+(s.write?'Record memory by ending your reply with lines like "#decision: ...", "#task: ...", "#done: ...".':'Memory is read-only for you.')+(s.call?`\nTo delegate, add a line "@Name: instruction". Teammates: ${T.sold.map(x=>x.name).join(', ')}.`:'');
+ const msgs=[{role:'system',content:sys},...T.hist,{role:'user',content:im.length?[{type:'text',text:txt},...im.map(a=>({type:'image_url',image_url:{url:a.src}}))]:txt}];
+ const r=await rotate(p,s.slot,'/chat/completions',{messages:msgs,max_tokens:Math.max(100,Math.min(s.budget,P.maxTokens-T.spent))}),out=r.choices?.[0]?.message?.content||'';
+ T.spent+=r.usage?.total_tokens||tok(msgs)+tok(out);
+ if(s.write)out.replace(/^#(decision|task|done):\s*(.+)$/gim,(_,k,v)=>{k=k.toLowerCase();const t=p.mem.tasks.find(x=>x.t.toLowerCase()==v.toLowerCase());if(k=='decision')p.mem.decisions.push(v);else if(t)t.s=k=='done'?'done':t.s;else p.mem.tasks.push({t:v,s:k=='done'?'done':'todo'});return''});
+ [...out.matchAll(/```(\w*)\n([\s\S]*?)```/g)].filter(m=>m[2].split('\n').length>5).forEach(m=>p.mem.art.push({name:`${s.name}-${m[1]||'code'}-${p.mem.art.length+1}`,type:'code',src:m[2],by:s.name}));
+ return{text:out.replace(/^#(decision|task|done):.*$/gim,'').trim()}
+}
+
+/* ---- Manager AI supervisor ---- */
+async function handle(p,raw,att){
+ const P=DB.policy,ar=DB.armies.find(a=>a.id==p.army),sold=(ar?ar.soldiers.map(i=>DB.soldiers.find(s=>s.id==i)):DB.soldiers).filter(Boolean),T={spent:0,sold};
+ if(!sold.length)throw Error('This project has no soldiers — assign an Army');
+ let body=raw;
+ att.forEach(a=>{p.mem.art.push({name:a.name,type:a.type=='image'?'image':'file',src:a.type=='image'?a.src:a.src.slice(0,30000),by:'You'});if(a.type=='text')body+=`\n\n[FILE ${a.name}]\n${a.src}`});
+ const b4=tok(body);body=trim(body,P.mode);if(b4-tok(body)>20)log(p,`Manager trimmed ${(b4-tok(body)).toLocaleString()} redundant tokens (${P.mode})`);
+ await compress(p);T.hist=ctxMsgs(p).slice(0,-1);
+ const img=/\b(image|picture|draw|logo|illustrat|render|poster|wallpaper|visual)\b/i.test(raw),heur=sold.find(x=>img?x.slot=='image':x.slot!='image')||sold[0],ov=sold.find(s=>raw.toLowerCase().startsWith('@'+s.name.toLowerCase()));
+ let steps=[];
+ if(ov){steps=[{soldier:ov.name,task:body.slice(ov.name.length+1).trim()||body}];log(p,`Manual override → ${ov.name}`)}
+ else if(P.mode!='strict'&&sold.length>1){try{const r=await rotate(p,'plan','/chat/completions',{max_tokens:300,messages:[{role:'system',content:`You are the Manager AI. Squad: ${sold.map(s=>`${s.name} [${s.slot}, ${s.budget}t] ${s.role}`).join('; ')}. Pick the cheapest sufficient soldiers, avoid duplicate work, max ${P.hops} steps. Reply with JSON only: {"steps":[{"soldier":"Name","task":"short instruction"}]}`},{role:'user',content:body.slice(0,2000)}]});T.spent+=r.usage?.total_tokens||300;steps=JSON.parse(r.choices[0].message.content.replace(/```json|```/g,'')).steps||[]}catch(e){log(p,'Manager planner unavailable → heuristic routing')}}
+ if(!steps.length)steps=[{soldier:heur.name,task:body}];
+ steps=steps.slice(0,P.hops);
+ let prior='',last='';
+ for(let i=0;i<steps.length;i++){
+  const st=steps[i],s=sold.find(x=>x.name.toLowerCase()==String(st.soldier).toLowerCase())||heur;
+  if(T.spent>=P.maxTokens){log(p,`Task budget of ${P.maxTokens} tokens reached → Manager stopped the run`);break}
+  if(sim(st.task,last)>.8){log(p,`${s.name} would repeat earlier work → merged and skipped`);continue}
+  last=st.task;log(p,i?`Handed off to ${s.name}`:`${s.name} takes the task`,'hand');
+  const full=st.task===body?body:st.task+'\n\nUSER REQUEST:\n'+body.slice(0,i?1500:12000);
+  const r=await run(p,s,full,prior,att,T);
+  if(r.text||r.img)p.chat.push({role:'assistant',who:s.name,text:r.text||'',img:r.img,ts:now()});
+  prior=(r.text||'[image delivered]').slice(0,1200);
+  if(s.call&&r.text)for(const m of r.text.matchAll(/^@([\w ]+?):\s*(.+)$/gim)){const t=sold.find(x=>x.name.toLowerCase()==m[1].toLowerCase());if(t&&t!==s&&steps.length<P.hops)steps.push({soldier:t.name,task:m[2]})}
+ }
+ p.used+=T.spent;log(p,`Mission complete · ${T.spent.toLocaleString()} tokens`)
+}
+
+/* ---- UI ---- */
+const md=t=>E(t).replace(/```(\w*)\n([\s\S]*?)```/g,'<pre>$2</pre>').replace(/`([^`\n]+)`/g,'<code>$1</code>');
+const opt=(a,sel)=>a.map(([v,l])=>`<option value="${E(v)}"${v==sel?' selected':''}>${E(l)}</option>`).join('');
+const chips=()=>{const c=$('#chips');if(c)c.innerHTML=files.map(f=>`<small>📎 ${E(f.name)}</small>`).join(' ')};
+function feed(){const el=$('#feed'),p=P_();if(!el||!p)return;el.innerHTML=[...p.chat.map(m=>({...m,k:m.role})),...p.feed].sort((a,b)=>a.ts-b.ts).map(x=>x.k=='user'||x.k=='assistant'?`<div class="m ${x.k}">${x.who?`<small>${E(x.who)}</small>`:''}${md(x.text)}${x.img?`<img src="${E(x.img)}">`:''}${(x.att||[]).map(a=>`<small>📎 ${E(a)} </small>`).join('')}</div>`:`<div class="ev ${x.k}">${E(x.t)}</div>`).join('')+(busy?'<div class=ev>⏳ squad working…</div>':'');el.scrollTop=el.scrollHeight}
+const V={
+projects(){return`<div class=c><h3>Deploy a project</h3><input id=pn placeholder="Project name"><select id=pa>${opt([['','No army (all soldiers)'],...DB.armies.map(a=>[a.id,'⚔ '+a.name])],DB.armies[0]?.id)}</select><input id=pc type=number placeholder="Token cap for this project (0 = none)"><textarea id=pb rows=2 placeholder="Brief & goals (pinned in memory)"></textarea><button class=pri data-a=np>Deploy</button></div>`+DB.projects.map(p=>`<div class=c><b>${E(p.name)}</b> <small>⚔ ${E(DB.armies.find(a=>a.id==p.army)?.name||'all soldiers')}</small><div class=bar><i style="width:${p.cap?Math.min(100,p.used/p.cap*100):0}%"></i></div><small>${p.used.toLocaleString()} tokens${p.cap?' / '+p.cap.toLocaleString():''}</small><div class=r><button data-a=open data-id=${p.id}>Open</button><button data-a=delp data-id=${p.id}>Delete</button></div></div>`).join('')},
+chat(){const p=P_();if(!p)return'<div class=c>Open or deploy a project first.</div>';return`<div class=r><select data-c=ps>${opt(DB.projects.map(x=>[x.id,x.name]),pid)}</select><button data-a=mem>🧠 Memory</button></div><div id=feed></div><div id=chips></div><div class=r><button data-a=att>📎</button><textarea id=msg rows=2 placeholder="Command your squad… (start with @Name to override the Manager)"></textarea><button class=pri data-a=send>▶</button></div><input type=file id=fi multiple hidden>`},
+armies(){return`<div class=c><h3>Soldiers</h3>`+DB.soldiers.map(s=>`<div class=r><span><b>${E(s.name)}</b><br><small>${SLOTS[s.slot]} · ${s.budget} tok/turn${s.call?' · can delegate':''}${s.write?'':' · read-only'}</small></span><button data-a=dels data-id=${s.id}>✕</button></div>`).join('')+`</div><div class=c><h3>Recruit a soldier</h3><input id=sn placeholder="Name (e.g. Audio Engineer)"><input id=sr placeholder="Role"><textarea id=sp rows=2 placeholder="System prompt"></textarea><div class=r><select id=ss>${opt(SO)}</select><input id=sb type=number value=1500></div><label><input type=checkbox id=sc>Can call other soldiers</label><label><input type=checkbox id=sw checked>Can write project memory</label><button class=pri data-a=ns>Add soldier</button></div><div class=c><h3>Armies</h3>`+DB.armies.map(a=>`<div class=r><span><b>⚔ ${E(a.name)}</b><br><small>${a.soldiers.map(i=>E(DB.soldiers.find(s=>s.id==i)?.name)).join(', ')}</small></span><button data-a=dela data-id=${a.id}>✕</button></div>`).join('')+`<input id=an placeholder="New army name">`+DB.soldiers.map(s=>`<label><input type=checkbox class=ac value=${s.id}>${E(s.name)}</label>`).join('')+`<button class=pri data-a=na>Save army</button></div>`},
+vault(){return SO.map(([sl,lb])=>`<div class=c><h3>${lb} magazines</h3>`+(mags(sl).map((k,i)=>`<div class=c><b>#${i+1} ${E(k.name)}</b> <small>${E(k.model)}</small> <small data-cd=${k.id}>${st(k)}</small><div class=bar><i style="width:${k.limit?Math.min(100,k.used/k.limit*100):Math.min(100,k.used)}%;background:${k.cool>now()?'var(--w)':'var(--a)'}"></i></div><small>${k.used} requests${k.limit?' of '+k.limit:''} · ${E(k.base)}</small><div class=r><button data-a=kup data-id=${k.id}>↑</button><button data-a=kdn data-id=${k.id}>↓</button><button data-a=ktg data-id=${k.id}>${k.on?'Disable':'Enable'}</button><button data-a=krs data-id=${k.id}>Refill</button><button data-a=kdel data-id=${k.id}>✕</button></div></div>`).join('')||'<small>Empty magazine</small>')+'</div>').join('')+`<div class=c><h3>Load a magazine</h3><select id=ks>${opt(SO)}</select><input id=kn placeholder="Label (e.g. Backup 2)"><input id=kb placeholder="Base URL, e.g. https://api.openai.com/v1"><input id=kk type=password placeholder="API key"><input id=km placeholder="Model ID"><input id=kl type=number placeholder="Request limit (optional)"><button class=pri data-a=kadd>Add key</button></div><div class=c><small>Phase 2 adds 3D Modeling and Audio magazines.</small></div>`},
+rules(){const q=DB.policy,n=(c,l,v)=>`<label>${l}<input data-c=${c} type=number value=${v}></label>`;return`<div class=c><h3>Manager AI policy</h3><select data-c=mode>${opt([['strict','Strict Token Saver (no planner call)'],['balanced','Balanced'],['quality','Maximum Quality']],q.mode)}</select>${n('maxTokens','Max tokens per task',q.maxTokens)}${n('hops','Max handoff loops',q.hops)}${n('ctx','Context window (tokens)',q.ctx)}${n('thr','Compress history at (% of window)',Math.round(q.thr*100))}<label><input type=checkbox data-c=media ${q.media?'checked':''}>Ask me before Image/3D API calls</label></div><div class=c><h3>Vault</h3><small>${crypto.subtle?'Keys stay in this browser only (IndexedDB) with no telemetry. Add a passphrase to encrypt them.':'Encryption needs HTTPS or localhost. Keys are stored unencrypted in this browser only.'}</small><div class=r>${crypto.subtle?`<button data-a=pw>${PW?'Change':'Set'} passphrase</button>`:''}<button data-a=wipe>Wipe all data</button></div></div>`}
+};
+function render(){const I={projects:'📁',chat:'💬',armies:'🪖',vault:'🗝️',rules:'⚙️'},L={projects:'Projects',chat:'Command',armies:'Armies',vault:'API Vault',rules:'Manager'};
+ $('#v').className=tab=='chat'?'ch':'';$('#v').innerHTML=V[tab]();
+ $('nav').innerHTML=Object.keys(V).map(k=>`<button data-a=tab data-t=${k} class="${k==tab?'on':''}"><b>${I[k]}</b>${L[k]}</button>`).join('');feed();chips();save()}
+function drawer(){const p=P_(),m=p.mem,P=DB.policy,u=live(p);$('#dr').innerHTML=`<div class=r><b>🧠 Shared memory · ${E(p.name)}</b><button data-a=x>✕</button></div><small>Live context ${u.toLocaleString()} / ${P.ctx.toLocaleString()} tokens</small><div class=bar><i style="width:${Math.min(100,u/P.ctx*100)}%"></i></div><h3>Project brief & goals</h3><textarea data-c=brief rows=3>${E(m.brief)}</textarea><h3>Architectural decisions</h3>${m.decisions.map(d=>`<div class=ev>${E(d)}</div>`).join('')||'<small>None yet</small>'}<h3>Task board (tap to change status)</h3>${m.tasks.map((t,i)=>`<div class=r><span>${E(t.t)}</span><button data-a=tk data-i=${i}>${t.s}</button></div>`).join('')||'<small>None yet</small>'}<h3>Artifact registry</h3>${m.art.map(a=>`<details><summary>${E(a.name)} <small>${a.type} · ${E(a.by)}</small></summary>${a.type=='image'?`<img src="${E(a.src)}">`:`<pre>${E(a.src.slice(0,4000))}</pre>`}</details>`).join('')||'<small>None yet</small>'}<h3>Rolling summary</h3><div class=ev>${E(m.sum||'Nothing folded yet')}</div><div class=r><button data-a=ej>Export JSON</button><button data-a=em>Export Markdown</button></div>`;$('#dr').classList.add('o')}
+
+/* ---- actions ---- */
+const mv=(id,d)=>{const k=DB.keys.find(x=>x.id==id),o=mags(k.slot)[mags(k.slot).indexOf(k)+d];if(!o)return;const a=DB.keys.indexOf(k),b=DB.keys.indexOf(o);[DB.keys[a],DB.keys[b]]=[DB.keys[b],DB.keys[a]]};
+const dl=(n,t)=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t]));a.download=n;a.click()};
+const readF=f=>new Promise(r=>{const x=new FileReader(),im=f.type.startsWith('image/');x.onload=()=>r({name:f.name,type:im?'image':'text',src:x.result});x.onerror=()=>r(null);im?x.readAsDataURL(f):x.readAsText(f)});
+const shrink=src=>new Promise(r=>{const i=new Image();i.onload=()=>{const k=Math.min(1,1024/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=i.width*k;c.height=i.height*k;c.getContext('2d').drawImage(i,0,0,c.width,c.height);r(c.toDataURL('image/jpeg',.8))};i.onerror=()=>r(src);i.src=src});
+async function send(){const p=P_(),el=$('#msg');if(!p||busy||!el)return;const raw=el.value.trim();if(!raw&&!files.length)return;if(p.cap&&p.used>=p.cap)return alert('Project token cap reached');
+ const att=files;files=[];el.value='';chips();
+ p.chat.push({role:'user',text:raw||`(attached ${att.length} file(s))`,ts:now(),att:att.map(a=>a.name),img:att.find(a=>a.type=='image')?.src});busy=true;feed();
+ try{await handle(p,raw,att)}catch(e){log(p,'⚠ '+e.message,'err')}
+ busy=false;feed();save()}
+const act={
+ tab(d){tab=d.t;render()},
+ np(){const n=$('#pn').value.trim();if(!n)return;const id=U();DB.projects.push({id,name:n,army:$('#pa').value,cap:+$('#pc').value||0,used:0,fold:0,chat:[],feed:[],mem:{brief:$('#pb').value,decisions:[],tasks:[],art:[],sum:''}});pid=id;tab='chat';render()},
+ open(d){pid=d.id;tab='chat';render()},
+ delp(d){if(confirm('Delete this project and its memory?')){DB.projects=DB.projects.filter(p=>p.id!=d.id);if(pid==d.id)pid=null;render()}},
+ ns(){const g=i=>$(i).value.trim(),n=g('#sn');if(!n)return;DB.soldiers.push({id:U(),name:n,role:g('#sr')||n,prompt:g('#sp'),slot:g('#ss'),budget:+g('#sb')||1500,call:$('#sc').checked,write:$('#sw').checked});render()},
+ dels(d){DB.soldiers=DB.soldiers.filter(s=>s.id!=d.id);DB.armies.forEach(a=>a.soldiers=a.soldiers.filter(i=>i!=d.id));render()},
+ na(){const n=$('#an').value.trim(),ids=[...document.querySelectorAll('.ac:checked')].map(x=>x.value);if(n&&ids.length){DB.armies.push({id:U(),name:n,soldiers:ids});render()}},
+ dela(d){DB.armies=DB.armies.filter(a=>a.id!=d.id);render()},
+ kadd(){const g=i=>$(i).value.trim(),k={id:U(),slot:g('#ks'),name:g('#kn')||'Key',base:g('#kb'),key:g('#kk'),model:g('#km'),limit:+g('#kl')||0,on:true,used:0,cool:0};if(!k.base||!k.key||!k.model)return alert('Base URL, API key and model ID are required');DB.keys.push(k);render()},
+ kup(d){mv(d.id,-1);render()},kdn(d){mv(d.id,1);render()},
+ ktg(d){const k=DB.keys.find(x=>x.id==d.id);k.on=!k.on;render()},
+ krs(d){const k=DB.keys.find(x=>x.id==d.id);k.used=0;k.cool=0;render()},
+ kdel(d){DB.keys=DB.keys.filter(x=>x.id!=d.id);render()},
+ mem(){drawer()},x(){$('#dr').classList.remove('o')},
+ tk(d){const t=P_().mem.tasks[d.i],o=['todo','doing','done','blocked'];t.s=o[(o.indexOf(t.s)+1)%4];drawer();save()},
+ att(){$('#fi').click()},send
+};
+act.ej=()=>{const p=P_();dl(p.name+'.json',JSON.stringify(p.mem,(k,v)=>k=='src'&&typeof v=='string'&&v.startsWith('data:')?'[inline image]':v,2))};
+act.em=()=>{const p=P_(),m=p.mem;dl(p.name+'.md',`# ${p.name}\n\n## Brief\n${m.brief}\n\n## Decisions\n${m.decisions.map(d=>'- '+d).join('\n')}\n\n## Tasks\n${m.tasks.map(t=>`- [${t.s}] ${t.t}`).join('\n')}\n\n## Artifacts\n${m.art.map(a=>`- ${a.name} (${a.type})`).join('\n')}\n\n## Rolling summary\n${m.sum}\n`)};
+act.pw=async()=>{const x=prompt('New vault passphrase (leave empty to remove encryption)');if(x===null)return;PW=x||null;await save();alert(PW?'Vault encrypted. You will be asked for the passphrase on launch.':'Vault stored unencrypted.');render()};
+act.wipe=async()=>{if(confirm('Erase ALL SquadCommand data on this device?')){await iput(0);location.reload()}};
+document.addEventListener('click',e=>{const a=e.target.closest('[data-a]');if(a)act[a.dataset.a]?.(a.dataset)});
+document.addEventListener('change',async e=>{const t=e.target,c=t.dataset.c;
+ if(t.id=='fi'){for(const f of t.files){if(!(f.type.startsWith('image/')||f.type.startsWith('text/')||/\.(md|txt|csv|json|jsx?|tsx?|py|html|css|java|go|rs|cpp?|ya?ml|toml|sql|sh)$/i.test(f.name))){alert(f.name+': Phase 1 reads text, code and image files');continue}const a=await readF(f);if(a){if(a.type=='image')a.src=await shrink(a.src);files.push(a)}}t.value='';return chips()}
+ if(!c)return;if(c=='ps'){pid=t.value;return render()}if(c=='brief'){P_().mem.brief=t.value;return save()}
+ const q=DB.policy;q[c]=c=='media'?t.checked:c=='mode'?t.value:+t.value;if(c=='thr')q.thr/=100;save()});
+(async()=>{try{DB=await load()}catch{document.body.textContent='Vault locked. Reload and enter the passphrase.';return}
+ pid=DB.projects[0]?.id||null;if(!DB.keys.length)tab='vault';else if(pid)tab='chat';
+ render();setInterval(()=>document.querySelectorAll('[data-cd]').forEach(e=>{const k=DB.keys.find(x=>x.id==e.dataset.cd);if(k)e.textContent=st(k)}),1e3);
+ if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{})})();
+</script></body></html>
